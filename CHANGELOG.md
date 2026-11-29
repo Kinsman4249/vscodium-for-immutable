@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The box could not start at all after the podman 6.2.0 / crun 1.31 update (Fedora 45, landed with the 2026-11-25 system update): podman 6.2.0 vendored CDI >= 1.1.1, which auto-adds `idmap`/`ridmap` options to every CDI bind mount as soon as a user namespace is present, and rootless containers cannot apply them - `podman start` failed with `crun: mount_setattr /usr/bin/nvidia-cuda-mps-control: Operation not permitted` on any box created with `--device nvidia.com/gpu=all` ([podman#30233](https://github.com/podman-container-tools/podman/issues/30233), fixed upstream in podman 6.2.1). `install-vscodium.sh` now probes for the regression with a throwaway keep-id container and, when it bites, mounts the GPU manually instead: it parses the CDI spec into plain `--device`/`--volume`/`--env` create args and replays the spec's `create-symlinks` and `update-ldcache` hooks inside the box after it starts, so CUDA behaves the same as the CDI path. `start_container` also recognizes the exact error on an existing CDI-created box and says to recreate it instead of dying with the raw crun message.
+- The installer also handles the second breakage the same update exposed: after an NVIDIA driver update (610.43.03 -> 620.73.04 on this host), `/etc/cdi/nvidia.yaml` still names the old versioned libraries, so even a healthy podman would bind nonexistent paths. When the on-disk spec is stale, the installer now regenerates a fresh spec rootless with `nvidia-ctk` (it only needs to read `/proc` and `/usr/lib64`) and mounts from that, while telling you the one sudo command that refreshes the on-disk spec; the manual mount path additionally skips spec entries whose host files are gone.
+
 ## [5.7.3] - 2026-11-14
 
 ### Fixed

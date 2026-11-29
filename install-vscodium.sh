@@ -104,7 +104,7 @@ set -euo pipefail
 
 # Bump this whenever the script's install logic changes. Only shown in --debug
 # output, so you can tell which version produced a given log.
-BUILD="2026.11.14-2"
+BUILD="2026.11.28-1"
 
 CONTAINER_NAME="vscodium-box"
 IMAGE="debian:12"
@@ -168,6 +168,12 @@ WITH_CLAUDE=0
 USE_CUDA=1
 CUDA_FLAG_GIVEN=0
 CUDA_ACTIVE=0
+# Set (create-time only) when the GPU is mounted manually from a CDI spec
+# instead of via podman's --device nvidia.com/gpu=all. The value is the spec
+# path; provision_container uses it to replay the CDI spec's symlink and
+# ldconfig hooks inside the container after it starts. Empty = the normal CDI
+# path was used, no replay needed.
+NVIDIA_FIXUP_SPEC=""
 # Provision the CUDA LLM runtimes (vLLM/Ollama/llama.cpp) and the CUDA toolkit
 # inside the box. On by default; opt out with --no-llm (it is a multi-GB
 # install, so keeping the choice explicit matters).
@@ -429,6 +435,208 @@ nvidia_cuda_available() {
     && { [ -f /etc/cdi/nvidia.yaml ] || [ -f /var/run/cdi/nvidia.yaml ]; }
 }
 
+# Path of the NVIDIA CDI spec the toolkit generated, if any. Mirrors the two
+# directories podman scans by default (podman picks up specs from these on
+# every `--device nvidia.com/gpu=all`).
+nvidia_cdi_spec() {
+  if [ -f /etc/cdi/nvidia.yaml ]; then
+    printf '%s' /etc/cdi/nvidia.yaml
+  elif [ -f /var/run/cdi/nvidia.yaml ]; then
+    printf '%s' /var/run/cdi/nvidia.yaml
+  fi
+}
+
+# Parses an NVIDIA CDI spec into tagged tab-separated lines that the other
+# helpers below consume:
+#   D<TAB>devicePath          a device node the spec hands to the container
+#   M<TAB>host<TAB>ctr<TAB>opts   a bind mount (opts: comma-joined, idmap-free)
+#   E<TAB>NAME=VALUE          a container-level env var from the spec
+#   L<TAB>target<TAB>linkPath     one create-symlinks --link target::link pair
+#   F<TAB>dir                 one update-ldcache --folder value
+#
+# This is a small line parser, not a YAML parser. That is fine here because
+# the spec is machine-written by nvidia-ctk with a stable layout: sections sit
+# at fixed indents and every value we need is on a line by itself. Duplicate
+# entries are normal (nvidia-ctk repeats each device node and symlink under
+# every device name, e.g. "0", the GPU uuid and "all"), so consumers must
+# dedupe.
+read_cdi_spec() {
+  awk '
+    # A top-level key (no leading whitespace) ends any section state we are in.
+    /^[^ #]/ { sec = ""; in_env = 0; ld = 0; want = 0; next }
+
+    # The top-level containerEdits env list: exactly 4-space indent, items at 8.
+    # Hook-local env lists live deeper (10/12 spaces) and never match these
+    # patterns, so NVIDIA_CTK_DEBUG noise stays out.
+    /^    env:$/ { in_env = 1; next }
+    in_env && /^ {8}- / { print "E\t" $2; next }
+    in_env { in_env = 0 }
+
+    # Device nodes: every "- path: /dev/..." line in the file is a deviceNodes
+    # entry (hooks and mounts use other key names), wherever it is nested.
+    /^[ ]*- path: \/dev\// { print "D\t" $3 }
+
+    # Mounts, under the 4-indent "mounts:" key. Each entry is hostPath /
+    # containerPath / options in that order; the next "- hostPath:" starts the
+    # following entry.
+    /^    mounts:/ { sec = "mounts"; next }
+    sec == "mounts" && /^[ ]*- hostPath:/ {
+      if (m_host != "") print "M\t" m_host "\t" m_cont "\t" m_opts
+      m_host = $3; m_cont = ""; m_opts = ""; in_opts = 0
+      next
+    }
+    sec == "mounts" && /^[ ]*containerPath:/ { m_cont = $2; next }
+    sec == "mounts" && /^[ ]*options:/ { in_opts = 1; next }
+    # Mount options, one per line. CDI 1.1.1 (podman 6.2.0) auto-injects
+    # idmap/ridmap options into specs at load time; strip any that appear in
+    # the file so the manual path never inherits them either.
+    sec == "mounts" && in_opts && /^[ ]+- [A-Za-z0-9-]+$/ {
+      o = $2
+      if (o != "idmap" && o != "ridmap") m_opts = (m_opts == "" ? o : m_opts "," o)
+      next
+    }
+
+    # create-symlinks links are the only "A::B" values in the spec. The target
+    # may be a bare name or ../name - the container fixup keeps it verbatim,
+    # matching how the nvidia-cdi-hook resolves it (relative to linkPath).
+    /^[ ]+- [^ :]+::[^ ]+$/ {
+      line = $0; sub(/^[ ]+- /, "", line)
+      split(line, kv, "::")
+      print "L\t" kv[1] "\t" kv[2]
+    }
+
+    # update-ldcache folders: "- --folder" followed by "- /some/dir".
+    /^[ ]+- update-ldcache$/ { ld = 1; next }
+    ld && /^[ ]+- --folder$/ { want = 1; next }
+    ld && want && /^[ ]+- \// { print "F\t" $2; want = 0; next }
+    ld && /^[ ]+- hookName:/ { ld = 0; want = 0 }
+
+    END {
+      if (m_host != "" && m_cont != "") print "M\t" m_host "\t" m_cont "\t" m_opts
+    }
+  ' "$1"
+}
+
+# Returns success when the CDI spec names files that no longer exist - which
+# is what happens after an NVIDIA driver update regenerates /usr/lib64 with a
+# new version suffix while /etc/cdi/nvidia.yaml still names the old one.
+cdi_spec_is_stale() {
+  local tag a
+  while IFS=$'\t' read -r tag a _; do
+    case "$tag" in
+      D|M) [ -e "$a" ] || return 0 ;;
+    esac
+  done < <(read_cdi_spec "$1")
+  return 1
+}
+
+# Generates a fresh CDI spec rootless into this project's state directory.
+# nvidia-ctk only needs to read /proc, /dev and /usr/lib64 to describe the
+# driver, so no root is required - it cannot write /etc/cdi, but the manual
+# mount path below does not need it to. Prints the spec path, or fails.
+generate_user_cdi_spec() {
+  command -v nvidia-ctk >/dev/null 2>&1 || return 1
+  local dir="${XDG_STATE_HOME:-$HOME/.local/state}/vscodium-box/cdi"
+  mkdir -p "$dir" || return 1
+  nvidia-ctk cdi generate --output="$dir/nvidia.yaml" >/dev/null 2>&1 || return 1
+  printf '%s' "$dir/nvidia.yaml"
+}
+
+# Returns success when podman can actually start a throwaway container with a
+# CDI device in a keep-id user namespace - the exact shape the box uses. This
+# guards against the podman 6.2.0 regression (podman issue #30233), where CDI
+# >= 1.1.1 auto-adds idmap/ridmap options to every CDI bind mount as soon as a
+# user namespace is present; rootless containers then fail to start with
+# "crun: mount_setattr ...: Operation not permitted". Only called with the
+# on-disk spec (the only one podman's CDI resolver can see), and only when it
+# is fresh, so a probe failure means podman is broken and the caller switches
+# to the manual mount path. If it fails for some other transient reason the
+# manual path is a harmless equivalent, so no error is distinguished.
+cdi_usable() {
+  podman run --rm --userns=keep-id --device nvidia.com/gpu=all "$IMAGE" true >/dev/null 2>&1
+}
+
+# Emits one podman create argument per line, reproducing a CDI spec's edits
+# with plain --device, --volume and --env flags. The caller appends these to
+# its create_args. Host paths that no longer exist are skipped so a stale spec
+# degrades instead of aborting the start; nvidia-ctk repeats entries across
+# device names, so device nodes are deduped on the way through.
+build_nvidia_manual_args() {
+  local spec="$1" tag a b c opts o clean
+  local -A seen_dev=()
+  while IFS=$'\t' read -r tag a b c; do
+    case "$tag" in
+      D)
+        [ -e "$a" ] || continue
+        if [ -z "${seen_dev[$a]:-}" ]; then
+          seen_dev["$a"]=1
+          printf '%s\n' "--device"
+          printf '%s\n' "$a"
+        fi
+        ;;
+      M)
+        [ -e "$a" ] || continue
+        # Keep only mount options podman accepts on -v, in the spec's order.
+        clean=""
+        IFS=',' read -ra opt_list <<<"${c:-}"
+        for o in "${opt_list[@]}"; do
+          case "$o" in
+            ro|rw|bind|rbind|nosuid|nodev|noexec|rprivate|rslave|rshared)
+              clean="${clean:+$clean,}$o" ;;
+          esac
+        done
+        [ -n "$clean" ] || clean="ro,nosuid,nodev"
+        printf '%s\n' "--volume"
+        printf '%s\n' "${a}:${b}:${clean}"
+        ;;
+      E)
+        printf '%s\n' "--env"
+        printf '%s\n' "$a"
+        ;;
+    esac
+  done < <(read_cdi_spec "$spec")
+}
+
+# Replays the two CDI hooks podman cannot run for us (create-symlinks and
+# update-ldcache) inside the running container. The CDI path gets these for
+# free as prestart hooks; the manual mount path has to run them after the box
+# is up. Both changes land in the container's writable rootfs, so they persist
+# across restarts and only need to run once after (re)creation. Failures are
+# fatal: a missing libcuda.so.1 symlink would only surface later as a cryptic
+# CUDA error deep inside the provisioned runtimes.
+apply_nvidia_fallback_fixups() {
+  local spec="$1" target link dir
+  local fixup_script
+  fixup_script="$(mktemp "${TMPDIR:-/tmp}/vscodium-box-nvidia-fixup.XXXXXX")"
+  {
+    printf '#!/bin/bash\nset -euo pipefail\n'
+    while IFS=$'\t' read -r target link; do
+      [ -n "${target:-}" ] || continue
+      dir="${link%/*}"
+      printf 'mkdir -p -- %q\n' "$dir"
+      printf 'ln -sfn -- %q %q\n' "$target" "$link"
+    done < <(read_cdi_spec "$spec" | awk -F'\t' '$1=="L"{print $2 "\t" $3}' | sort -u)
+    if read_cdi_spec "$spec" | awk -F'\t' '$1=="F"{print $2}' | sort -u > "$fixup_script.folders" \
+       && [ -s "$fixup_script.folders" ]; then
+      printf 'printf "%%s\\n"'
+      while IFS= read -r dir; do
+        printf ' %q' "$dir"
+      done < "$fixup_script.folders"
+      printf ' > /etc/ld.so.conf.d/vscodium-box-nvidia-cdi.conf\n'
+      printf 'ldconfig\n'
+    fi
+  } > "$fixup_script"
+  rm -f "$fixup_script.folders"
+  # --interactive matters: without it podman exec does not forward stdin, so
+  # `bash -s` would read EOF, run nothing, and exit 0 - a silent no-op that
+  # looks like success.
+  if ! podman exec --interactive --user root "$CONTAINER_NAME" bash -s < "$fixup_script"; then
+    rm -f "$fixup_script"
+    die "replaying the CDI spec's symlink/ldconfig hooks inside the box failed - CUDA will not work in this container."
+  fi
+  rm -f "$fixup_script"
+}
+
 # Installs (or refreshes) the targeted SELinux allow rule that lets the
 # container's process domain use the NVIDIA device nodes. The nodes are labeled
 # xserver_misc_device_t by systemd-udev, and container_t is denied that type -
@@ -593,9 +801,58 @@ create_container() {
       # ensure_nvidia_selinux_module. The CDI spec also carries the /dev/dri
       # device the toolkit found, so both compute and graphics come through
       # in one flag.
-      create_args+=(--device nvidia.com/gpu=all)
+      #
+      # Two things can force the manual mount path below instead of the plain
+      # --device nvidia.com/gpu=all flag:
+      #
+      # 1. A stale spec. A driver update rewrites /usr/lib64 with a new
+      #    version suffix; /etc/cdi/nvidia.yaml still names the old files, so
+      #    podman would bind nonexistent paths and the container would fail to
+      #    start. A fresh spec can be regenerated rootless into our state dir
+      #    (nvidia-ctk only needs to read /proc and /usr/lib64), but podman's
+      #    CDI resolver only reads /etc/cdi and /var/run/cdi, so a regenerated
+      #    spec can only serve the manual path.
+      # 2. A broken podman CDI resolver. podman 6.2.0 (CDI >= 1.1.1)
+      #    auto-adds idmap/ridmap options to every CDI bind mount as soon as a
+      #    user namespace is present, and rootless containers cannot apply
+      #    them - every start fails with "crun: mount_setattr ...: Operation
+      #    not permitted" (podman issue #30233, fixed in podman 6.2.1). The
+      #    box always runs keep-id, i.e. always has a user namespace, so a
+      #    probe container with the exact same shape decides which path is
+      #    used.
+      local nvidia_spec on_disk_spec
+      on_disk_spec="$(nvidia_cdi_spec)"
+      nvidia_spec="$on_disk_spec"
+      if cdi_spec_is_stale "$on_disk_spec"; then
+        echo "The CDI spec ($on_disk_spec) predates the installed NVIDIA driver - generating a fresh copy..."
+        nvidia_spec="$(generate_user_cdi_spec)" || nvidia_spec=""
+        if [ -n "$nvidia_spec" ]; then
+          echo "  Note: $on_disk_spec is still stale on disk; refresh it with:"
+          echo "    sudo nvidia-ctk cdi generate --output=$on_disk_spec"
+        else
+          nvidia_spec="$on_disk_spec"
+          echo "  Warning: could not regenerate the CDI spec (nvidia-ctk missing or failed)."
+          echo "  CUDA inside the box will likely fail until you run:"
+          echo "    sudo nvidia-ctk cdi generate --output=$on_disk_spec"
+        fi
+      fi
+      if [ "$nvidia_spec" = "$on_disk_spec" ] && cdi_usable; then
+        create_args+=(--device nvidia.com/gpu=all)
+        echo "NVIDIA GPU found - exposing it and the CUDA driver to the container (nvidia.com/gpu)."
+      else
+        if [ "$nvidia_spec" = "$on_disk_spec" ]; then
+          echo "podman's CDI device handling is broken for rootless containers here (known podman 6.2.0 regression, podman issue #30233)."
+        fi
+        echo "Exposing the GPU by mounting the driver files and device nodes from the CDI spec directly."
+        while IFS= read -r arg; do
+          create_args+=("$arg")
+        done < <(build_nvidia_manual_args "$nvidia_spec")
+        # The plain CDI path runs the spec's create-symlinks and
+        # update-ldcache hooks for us; the manual path replays them inside the
+        # box after it starts (see apply_nvidia_fallback_fixups).
+        NVIDIA_FIXUP_SPEC="$nvidia_spec"
+      fi
       CUDA_ACTIVE=1
-      echo "NVIDIA GPU found - exposing it and the CUDA driver to the container (nvidia.com/gpu)."
     elif [ "$CUDA_FLAG_GIVEN" -eq 1 ]; then
       die "--cuda was passed but the host has no usable NVIDIA CDI setup (need /dev/nvidiactl and /etc/cdi/nvidia.yaml, typically via the nvidia-container-toolkit). Install the toolkit and run 'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml', or pass --no-cuda."
     else
@@ -646,6 +903,19 @@ start_container() {
       podman system migrate || die "podman system migrate failed - the container cannot start. See the podman error above."
       podman start "$CONTAINER_NAME" >/dev/null
       ;;
+    *mount_setattr*)
+      # An existing box that was created with --device nvidia.com/gpu=all,
+      # started by the podman 6.2.0 CDI regression (podman issue #30233): CDI
+      # >= 1.1.1 adds idmap/ridmap options to the CDI bind mounts whenever a
+      # user namespace is present, and rootless containers cannot apply them.
+      # The devices are baked in at creation, so the fix is to recreate the
+      # box with an installer that mounts the GPU manually (the fresh-create
+      # path probes for this regression and avoids CDI there).
+      die "the box cannot start: podman's CDI handling is broken for rootless containers (known podman 6.2.0 regression, podman issue #30233 - 'crun: mount_setattr ... Operation not permitted').
+The NVIDIA devices of an existing container are fixed at creation, so recreate the box with this (fixed) installer:
+  ./uninstall-vscodium.sh
+  ./install-vscodium.sh"
+      ;;
     *)
       die "$out"
       ;;
@@ -655,6 +925,14 @@ start_container() {
 provision_container() {
   echo "Provisioning the container (this is the slow part on a first run)..."
   start_container
+  # The manual GPU mount path (NVIDIA_FIXUP_SPEC) has to replay the CDI
+  # spec's create-symlinks and update-ldcache hooks that the normal CDI path
+  # gets as prestart hooks. The changes persist in the container's rootfs, so
+  # this runs once per (re)creation and is a no-op cost on later provisions.
+  if [ "$CUDA_ACTIVE" -eq 1 ] && [ -n "$NVIDIA_FIXUP_SPEC" ]; then
+    echo "Applying the NVIDIA CDI spec's symlink and library cache updates inside the box..."
+    apply_nvidia_fallback_fixups "$NVIDIA_FIXUP_SPEC"
+  fi
   podman exec --interactive --user root \
     --env "BOX_USER=$(id -un)" \
     --env "BOX_UID=$(id -u)" \

@@ -507,6 +507,36 @@ sudo semodule -i /tmp/vscodium-box-nvidia.pp
 Remove it with `sudo semodule -r vscodium-box-nvidia` if you stop using the GPU.
 Without it the box simply can't open the GPU - everything else still installs.
 
+### When the installer mounts the GPU manually instead of CDI
+
+Two host situations make `--device nvidia.com/gpu=all` unusable, and the
+installer detects both at create time and falls back to mounting the exact
+same device nodes and driver files by hand, parsed from the CDI spec (plus a
+one-shot replay of the spec's symlink and `ldconfig` hooks inside the box):
+
+- **A stale spec.** An NVIDIA driver update rewrites `/usr/lib64` with a new
+  version suffix while `/etc/cdi/nvidia.yaml` still names the old files. The
+  installer regenerates a fresh spec rootless with `nvidia-ctk` (it only needs
+  to read `/proc` and `/usr/lib64`) and mounts from that. The on-disk spec
+  stays stale - refresh it with
+  `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` when convenient.
+- **The podman 6.2.0 CDI regression** ([podman#30233](https://github.com/podman-container-tools/podman/issues/30233)).
+  CDI >= 1.1.1 auto-adds `idmap`/`ridmap` options to every CDI bind mount as
+  soon as a user namespace is present, and rootless containers cannot apply
+  them - every start fails with `crun: mount_setattr ...: Operation not
+  permitted`. The box always runs `keep-id`, so the installer probes for this
+  with a throwaway container and skips CDI when it fails. Fixed upstream in
+  podman 6.2.1; after the host podman updates, fresh installs use CDI again.
+
+An existing box created with the CDI device cannot be migrated in place - its
+devices are fixed at creation. If `podman start` fails with the
+`mount_setattr` error, recreate the box:
+
+```bash
+./uninstall-vscodium.sh
+./install-vscodium.sh
+```
+
 The GPU passthrough and CUDA provisioning are fixed at container creation
 (`--no-cuda`/`--no-llm` change them only on a fresh install), and the CUDA
 runtimes no-op on hosts with no driver, so a plain `./install-vscodium.sh` on a
